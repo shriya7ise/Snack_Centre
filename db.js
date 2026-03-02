@@ -1,8 +1,8 @@
 const Database = require('better-sqlite3');
-const path = require('path');
 
-const db = new Database(path.join(__dirname, 'snack_centre.db'));
+const db = new Database('/tmp/snack_centre.db');
 
+module.exports = db;
 // Enable WAL mode for better performance
 db.pragma('journal_mode = WAL');
 
