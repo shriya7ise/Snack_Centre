@@ -1,286 +1,278 @@
 require('dotenv').config();
 const express = require('express');
-const cors = require('cors');
-const cron = require('node-cron');
-const { db, initDB } = require('./db');
+const cors    = require('cors');
+const cron    = require('node-cron');
+const { query, queryOne, initDB }                                            = require('./db');
 const { getEventsForDate, getEventsForMonth, getUpcomingEvents, ALL_EVENTS } = require('./indianCalendar');
-const { generateDailyRecommendation, getPersonalizedInsights } = require('./aiAgent');
+const { generateDailyRecommendation, getPersonalizedInsights }               = require('./aiAgent');
 
-const app = express();
+const app  = express();
 const PORT = process.env.PORT || 3001;
 
 app.use(cors());
 app.use(express.json());
 
-// Initialize DB
-initDB();
+// ─── INIT ────────────────────────────────────────────────────────────────────
 
-// Seed Indian calendar events into DB
-const seedCalendarEvents = () => {
-  const insert = db.prepare(`
-    INSERT OR IGNORE INTO indian_calendar_events (date, event_name, event_type)
-    VALUES (?, ?, ?)
-  `);
-  ALL_EVENTS.forEach(e => insert.run(e.date, e.name, e.type));
-};
-seedCalendarEvents();
-
-// ─── DASHBOARD SUMMARY ──────────────────────────────────────────────────────
-
-app.get('/api/dashboard', (req, res) => {
-  const today = new Date().toISOString().split('T')[0];
-  const firstOfMonth = today.substring(0, 7) + '-01';
-
-  // Today's income
-  const todayIncome = db.prepare(
-    'SELECT * FROM daily_income WHERE date = ?'
-  ).get(today) || { total_income: 0 };
-
-  // Today's sales
-  const todaySales = db.prepare(
-    'SELECT snack_name, count, unit_price FROM snack_sales WHERE date = ?'
-  ).all(today);
-
-  // Today's expenditure
-  const todayExpense = db.prepare(
-    'SELECT COALESCE(SUM(total_amount), 0) as total FROM expenditure WHERE date = ?'
-  ).get(today);
-
-  // Monthly income
-  const monthlyIncome = db.prepare(`
-    SELECT COALESCE(SUM(total_income), 0) as total FROM daily_income
-    WHERE date >= ?
-  `).get(firstOfMonth);
-
-  // Monthly expense
-  const monthlyExpense = db.prepare(`
-    SELECT COALESCE(SUM(total_amount), 0) as total FROM expenditure
-    WHERE date >= ?
-  `).get(firstOfMonth);
-
-  // Last 7 days chart data
-  const weekData = db.prepare(`
-    SELECT di.date,
-           di.total_income as income,
-           COALESCE(SUM(e.total_amount), 0) as expense,
-           di.total_income - COALESCE(SUM(e.total_amount), 0) as profit
-    FROM daily_income di
-    LEFT JOIN expenditure e ON di.date = e.date
-    WHERE di.date >= date('now', '-7 days')
-    GROUP BY di.date
-    ORDER BY di.date ASC
-  `).all();
-
-  // Calendar events
-  const todayEvents = getEventsForDate(today);
-  const upcoming = getUpcomingEvents(7);
-
-  // Latest AI recommendation
-  const latestRec = db.prepare(`
-    SELECT * FROM ai_recommendations WHERE date = ? ORDER BY created_at DESC LIMIT 1
-  `).get(today);
-
-  res.json({
-    today,
-    todayIncome: todayIncome.total_income,
-    todayExpense: todayExpense.total,
-    todayProfit: todayIncome.total_income - todayExpense.total,
-    todaySales,
-    monthlyIncome: monthlyIncome.total,
-    monthlyExpense: monthlyExpense.total,
-    monthlyProfit: monthlyIncome.total - monthlyExpense.total,
-    weekData,
-    todayEvents,
-    upcomingEvents: upcoming,
-    aiRecommendation: latestRec ? JSON.parse(latestRec.recommendation) : null,
-  });
-});
-
-// ─── INCOME ─────────────────────────────────────────────────────────────────
-
-app.get('/api/income', (req, res) => {
-  const { from, to } = req.query;
-  const rows = db.prepare(`
-    SELECT * FROM daily_income WHERE date BETWEEN ? AND ? ORDER BY date DESC
-  `).all(from || '2024-01-01', to || '2099-12-31');
-  res.json(rows);
-});
-
-app.post('/api/income', (req, res) => {
-  const { date, total_income, notes } = req.body;
-  const stmt = db.prepare(`
-    INSERT INTO daily_income (date, total_income, notes)
-    VALUES (?, ?, ?)
-    ON CONFLICT(date) DO UPDATE SET total_income = excluded.total_income, notes = excluded.notes
-  `);
-  stmt.run(date, total_income, notes);
-  res.json({ success: true });
-});
-
-// ─── EXPENDITURE ────────────────────────────────────────────────────────────
-
-app.get('/api/expenditure', (req, res) => {
-  const { from, to, date } = req.query;
-  if (date) {
-    const rows = db.prepare('SELECT * FROM expenditure WHERE date = ? ORDER BY created_at DESC').all(date);
-    return res.json(rows);
+async function bootstrap() {
+  await initDB();
+  for (const e of ALL_EVENTS) {
+    await query(
+      'INSERT INTO indian_calendar_events (date, event_name, event_type) VALUES ($1,$2,$3) ON CONFLICT (date, event_name) DO NOTHING',
+      [e.date, e.name, e.type]
+    );
   }
-  const rows = db.prepare(`
-    SELECT * FROM expenditure WHERE date BETWEEN ? AND ? ORDER BY date DESC, created_at DESC
-  `).all(from || '2024-01-01', to || '2099-12-31');
-  res.json(rows);
+  console.log('✅ Bootstrap complete');
+}
+bootstrap().catch(err => { console.error('Bootstrap failed:', err); process.exit(1); });
+
+// ─── DASHBOARD ───────────────────────────────────────────────────────────────
+
+app.get('/api/dashboard', async (req, res) => {
+  try {
+    const today        = new Date().toISOString().split('T')[0];
+    const firstOfMonth = today.substring(0, 7) + '-01';
+
+    const [todayIncome, todaySales, todayExpense, monthlyIncome, monthlyExpense, weekData, latestRec] = await Promise.all([
+      queryOne('SELECT * FROM daily_income WHERE date = $1', [today]),
+      query('SELECT snack_name, count, unit_price FROM snack_sales WHERE date = $1', [today]),
+      queryOne('SELECT COALESCE(SUM(total_amount),0) as total FROM expenditure WHERE date = $1', [today]),
+      queryOne('SELECT COALESCE(SUM(total_income),0) as total FROM daily_income WHERE date >= $1', [firstOfMonth]),
+      queryOne('SELECT COALESCE(SUM(total_amount),0) as total FROM expenditure WHERE date >= $1', [firstOfMonth]),
+      query(`SELECT di.date,
+               di.total_income as income,
+               COALESCE(SUM(e.total_amount),0) as expense,
+               di.total_income - COALESCE(SUM(e.total_amount),0) as profit
+             FROM daily_income di
+             LEFT JOIN expenditure e ON di.date = e.date
+             WHERE di.date >= (CURRENT_DATE - INTERVAL '7 days')::text
+             GROUP BY di.date, di.total_income
+             ORDER BY di.date ASC`, []),
+      queryOne('SELECT * FROM ai_recommendations WHERE date = $1 ORDER BY created_at DESC LIMIT 1', [today]),
+    ]);
+
+    const todayEvents = getEventsForDate(today);
+    const upcoming    = getUpcomingEvents(7);
+    const ti = parseFloat(todayIncome?.total_income) || 0;
+    const te = parseFloat(todayExpense?.total)        || 0;
+    const mi = parseFloat(monthlyIncome?.total)       || 0;
+    const me = parseFloat(monthlyExpense?.total)      || 0;
+
+    res.json({
+      today,
+      todayIncome: ti, todayExpense: te, todayProfit: ti - te,
+      todaySales,
+      monthlyIncome: mi, monthlyExpense: me, monthlyProfit: mi - me,
+      weekData: weekData.map(r => ({ ...r, income: parseFloat(r.income), expense: parseFloat(r.expense), profit: parseFloat(r.profit) })),
+      todayEvents, upcomingEvents: upcoming,
+      aiRecommendation: latestRec ? JSON.parse(latestRec.recommendation) : null,
+    });
+  } catch (err) { console.error(err); res.status(500).json({ error: err.message }); }
 });
 
-app.post('/api/expenditure', (req, res) => {
-  const { date, category, item_name, quantity, unit, unit_price, total_amount, notes } = req.body;
-  const stmt = db.prepare(`
-    INSERT INTO expenditure (date, category, item_name, quantity, unit, unit_price, total_amount, notes)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(date, category, item_name, quantity || 1, unit || 'unit', unit_price, total_amount, notes);
-  res.json({ success: true });
+// ─── INCOME ──────────────────────────────────────────────────────────────────
+
+app.get('/api/income', async (req, res) => {
+  try {
+    const rows = await query('SELECT * FROM daily_income WHERE date BETWEEN $1 AND $2 ORDER BY date DESC',
+      [req.query.from || '2024-01-01', req.query.to || '2099-12-31']);
+    res.json(rows);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-app.delete('/api/expenditure/:id', (req, res) => {
-  db.prepare('DELETE FROM expenditure WHERE id = ?').run(req.params.id);
-  res.json({ success: true });
+app.post('/api/income', async (req, res) => {
+  try {
+    const { date, total_income, notes } = req.body;
+    await query('INSERT INTO daily_income (date,total_income,notes) VALUES ($1,$2,$3) ON CONFLICT (date) DO UPDATE SET total_income=EXCLUDED.total_income, notes=EXCLUDED.notes',
+      [date, total_income, notes]);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── SNACK SALES ────────────────────────────────────────────────────────────
+// ─── EXPENDITURE ─────────────────────────────────────────────────────────────
 
-app.get('/api/snack-items', (req, res) => {
-  const items = db.prepare('SELECT * FROM snack_items WHERE is_active = 1 ORDER BY sort_order').all();
-  res.json(items);
-});
-
-app.post('/api/snack-items', (req, res) => {
-  const { name, display_name, default_price } = req.body;
-  db.prepare('INSERT INTO snack_items (name, display_name, default_price) VALUES (?, ?, ?)').run(name, display_name, default_price);
-  res.json({ success: true });
-});
-
-app.get('/api/snack-sales', (req, res) => {
-  const { date, from, to } = req.query;
-  if (date) {
-    const rows = db.prepare('SELECT * FROM snack_sales WHERE date = ?').all(date);
-    return res.json(rows);
-  }
-  const rows = db.prepare(`
-    SELECT date, snack_name, SUM(count) as count
-    FROM snack_sales
-    WHERE date BETWEEN ? AND ?
-    GROUP BY date, snack_name
-    ORDER BY date DESC
-  `).all(from || '2024-01-01', to || '2099-12-31');
-  res.json(rows);
-});
-
-// Increment snack count (the +1 button)
-app.post('/api/snack-sales/increment', (req, res) => {
-  const { date, snack_name, increment = 1, unit_price } = req.body;
-  const existing = db.prepare('SELECT * FROM snack_sales WHERE date = ? AND snack_name = ?').get(date, snack_name);
-
-  if (existing) {
-    db.prepare('UPDATE snack_sales SET count = count + ? WHERE date = ? AND snack_name = ?').run(increment, date, snack_name);
-  } else {
-    db.prepare('INSERT INTO snack_sales (date, snack_name, count, unit_price) VALUES (?, ?, ?, ?)').run(date, snack_name, increment, unit_price || 0);
-  }
-
-  // Auto-update daily income based on sales
-  autoUpdateIncome(date);
-  res.json({ success: true });
-});
-
-// Set exact count for a snack
-app.post('/api/snack-sales/set', (req, res) => {
-  const { date, snack_name, count, unit_price } = req.body;
-  db.prepare(`
-    INSERT INTO snack_sales (date, snack_name, count, unit_price) VALUES (?, ?, ?, ?)
-    ON CONFLICT(date, snack_name) DO UPDATE SET count = excluded.count, unit_price = excluded.unit_price
-  `).run(date, snack_name, count, unit_price || 0);
-  autoUpdateIncome(date);
-  res.json({ success: true });
-});
-
-function autoUpdateIncome(date) {
-  // Calculate income from snack sales if prices are set
-  const salesTotal = db.prepare(`
-    SELECT COALESCE(SUM(count * unit_price), 0) as total FROM snack_sales WHERE date = ? AND unit_price > 0
-  `).get(date);
-
-  if (salesTotal.total > 0) {
-    const existing = db.prepare('SELECT * FROM daily_income WHERE date = ?').get(date);
-    if (!existing) {
-      db.prepare('INSERT INTO daily_income (date, total_income) VALUES (?, ?)').run(date, salesTotal.total);
+app.get('/api/expenditure', async (req, res) => {
+  try {
+    const { from, to, date } = req.query;
+    if (date) {
+      return res.json(await query('SELECT * FROM expenditure WHERE date=$1 ORDER BY created_at DESC', [date]));
     }
-    // Don't override manual income entries; just ensure record exists
+    res.json(await query('SELECT * FROM expenditure WHERE date BETWEEN $1 AND $2 ORDER BY date DESC, created_at DESC',
+      [from || '2024-01-01', to || '2099-12-31']));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/expenditure', async (req, res) => {
+  try {
+    const { date, category, item_name, quantity, unit, unit_price, total_amount, notes } = req.body;
+    await query('INSERT INTO expenditure (date,category,item_name,quantity,unit,unit_price,total_amount,notes) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [date, category, item_name, quantity||1, unit||'unit', unit_price, total_amount, notes]);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.delete('/api/expenditure/:id', async (req, res) => {
+  try {
+    await query('DELETE FROM expenditure WHERE id=$1', [req.params.id]);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── SNACK ITEMS ─────────────────────────────────────────────────────────────
+
+app.get('/api/snack-items', async (req, res) => {
+  try {
+    res.json(await query('SELECT * FROM snack_items WHERE is_active=1 ORDER BY sort_order'));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/snack-items', async (req, res) => {
+  try {
+    const { name, display_name, default_price } = req.body;
+    await query('INSERT INTO snack_items (name,display_name,default_price) VALUES ($1,$2,$3)', [name, display_name, default_price]);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── SNACK SALES ─────────────────────────────────────────────────────────────
+
+app.get('/api/snack-sales', async (req, res) => {
+  try {
+    const { date, from, to } = req.query;
+    if (date) return res.json(await query('SELECT * FROM snack_sales WHERE date=$1', [date]));
+    res.json(await query('SELECT date, snack_name, SUM(count) as count FROM snack_sales WHERE date BETWEEN $1 AND $2 GROUP BY date, snack_name ORDER BY date DESC',
+      [from || '2024-01-01', to || '2099-12-31']));
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/snack-sales/increment', async (req, res) => {
+  try {
+    const { date, snack_name, increment = 1, unit_price } = req.body;
+    await query(`INSERT INTO snack_sales (date,snack_name,count,unit_price) VALUES ($1,$2,$3,$4)
+      ON CONFLICT (date,snack_name) DO UPDATE SET count = snack_sales.count + EXCLUDED.count`,
+      [date, snack_name, increment, unit_price || 0]);
+    await autoUpdateIncome(date);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.post('/api/snack-sales/set', async (req, res) => {
+  try {
+    const { date, snack_name, count, unit_price } = req.body;
+    await query(`INSERT INTO snack_sales (date,snack_name,count,unit_price) VALUES ($1,$2,$3,$4)
+      ON CONFLICT (date,snack_name) DO UPDATE SET count=EXCLUDED.count, unit_price=EXCLUDED.unit_price`,
+      [date, snack_name, count, unit_price || 0]);
+    await autoUpdateIncome(date);
+    res.json({ success: true });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+async function autoUpdateIncome(date) {
+  const row   = await queryOne('SELECT COALESCE(SUM(count*unit_price),0) as total FROM snack_sales WHERE date=$1 AND unit_price>0', [date]);
+  const total = parseFloat(row?.total) || 0;
+  if (total > 0) {
+    await query('INSERT INTO daily_income (date,total_income) VALUES ($1,$2) ON CONFLICT (date) DO UPDATE SET total_income=EXCLUDED.total_income',
+      [date, total]);
   }
 }
 
-// Monthly snack summary table
-app.get('/api/snack-sales/monthly', (req, res) => {
-  const { year, month } = req.query;
-  const prefix = `${year}-${String(month).padStart(2, '0')}`;
-
-  const rows = db.prepare(`
-    SELECT date, snack_name, count
-    FROM snack_sales
-    WHERE date LIKE ?
-    ORDER BY date ASC
-  `).all(`${prefix}%`);
-
-  // Pivot: { date -> { snack_name -> count } }
-  const dates = [...new Set(rows.map(r => r.date))];
-  const snacks = [...new Set(rows.map(r => r.snack_name))];
-  const pivot = {};
-  dates.forEach(d => {
-    pivot[d] = {};
-    snacks.forEach(s => { pivot[d][s] = 0; });
-  });
-  rows.forEach(r => { pivot[r.date][r.snack_name] = r.count; });
-
-  res.json({ pivot, dates, snacks });
+app.get('/api/snack-sales/monthly', async (req, res) => {
+  try {
+    const { year, month } = req.query;
+    const prefix = `${year}-${String(month).padStart(2, '0')}`;
+    const rows   = await query("SELECT date, snack_name, count FROM snack_sales WHERE date LIKE $1 ORDER BY date ASC", [`${prefix}%`]);
+    const dates  = [...new Set(rows.map(r => r.date))];
+    const snacks = [...new Set(rows.map(r => r.snack_name))];
+    const pivot  = {};
+    dates.forEach(d => { pivot[d] = {}; snacks.forEach(s => { pivot[d][s] = 0; }); });
+    rows.forEach(r => { pivot[r.date][r.snack_name] = r.count; });
+    res.json({ pivot, dates, snacks });
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── PROFIT ANALYSIS ────────────────────────────────────────────────────────
+// ─── VOICE: SALES (Groq) ─────────────────────────────────────────────────────
 
-app.get('/api/profit', (req, res) => {
-  const { from, to, period } = req.query;
+app.post('/api/voice/parse', async (req, res) => {
+  const { transcript } = req.body;
+  if (!transcript) return res.status(400).json({ success: false, orders: [] });
+  try {
+    const snackItems = await query('SELECT name, display_name, default_price FROM snack_items WHERE is_active=1 ORDER BY sort_order');
+    const snackList  = snackItems.map(s => `  - "${s.name}" (${s.display_name}, ₹${s.default_price})`).join('\n');
+    const prompt = `Voice order parser for Maharashtra snack stall. Customer said: "${transcript}"
+Menu:\n${snackList}
+Marathi numbers: एक=1,दोन=2,तीन=3,चार=4,पाच=5 / ek=1,don=2,teen=3,char=4,paach=5
+Return ONLY JSON: {"orders":[{"snack_name":"<name>","display_name":"<display>","count":<int>,"unit_price":<price>}]}
+No match: {"orders":[]}`;
 
-  let groupBy = 'di.date';
-  let dateFrom = from || new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0];
-  let dateTo = to || new Date().toISOString().split('T')[0];
-
-  if (period === 'month') {
-    groupBy = "strftime('%Y-%m', di.date)";
-  }
-
-  const rows = db.prepare(`
-    SELECT ${groupBy} as period,
-           SUM(di.total_income) as total_income,
-           COALESCE(SUM(e.total_amount), 0) as total_expense,
-           SUM(di.total_income) - COALESCE(SUM(e.total_amount), 0) as profit,
-           COUNT(DISTINCT di.date) as days
-    FROM daily_income di
-    LEFT JOIN expenditure e ON di.date = e.date
-    WHERE di.date BETWEEN ? AND ?
-    GROUP BY ${groupBy}
-    ORDER BY ${groupBy} DESC
-  `).all(dateFrom, dateTo);
-
-  // Expense breakdown by category
-  const categoryBreakdown = db.prepare(`
-    SELECT category, SUM(total_amount) as total
-    FROM expenditure
-    WHERE date BETWEEN ? AND ?
-    GROUP BY category
-    ORDER BY total DESC
-  `).all(dateFrom, dateTo);
-
-  res.json({ rows, categoryBreakdown });
+    const gr = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.GROQ_API_KEY}` },
+      body: JSON.stringify({ model: 'llama-3.1-8b-instant', max_tokens: 250, temperature: 0, messages: [{ role: 'user', content: prompt }] }),
+    });
+    if (!gr.ok) return res.json({ success: false, orders: [] });
+    const raw   = (await gr.json()).choices?.[0]?.message?.content?.trim() || '{}';
+    const clean = raw.replace(/```json|```/g, '').trim();
+    const s = clean.indexOf('{'), e = clean.lastIndexOf('}');
+    const parsed = JSON.parse(s !== -1 ? clean.slice(s, e+1) : clean);
+    const validOrders = (parsed.orders || []).filter(o => o.snack_name && o.count > 0).map(o => {
+      const item = snackItems.find(i => i.name === o.snack_name);
+      return item ? { snack_name: item.name, display_name: item.display_name, count: Math.round(o.count), unit_price: item.default_price } : null;
+    }).filter(Boolean);
+    res.json({ success: true, orders: validOrders, transcript });
+  } catch (err) { res.json({ success: false, error: err.message, orders: [] }); }
 });
 
-// ─── CALENDAR ───────────────────────────────────────────────────────────────
+// ─── VOICE: EXPENSE (Groq) ───────────────────────────────────────────────────
+
+app.post('/api/voice/parse-expense', async (req, res) => {
+  const { transcript } = req.body;
+  if (!transcript) return res.status(400).json({ success: false });
+  const prompt = `Expense parser for Maharashtra snack stall. Owner said: "${transcript}"
+Categories: vegetable(batata/potato,kanda/onion,tomato...), oil(tel,oil...), spices(masala,haldi...), plates, gas(cylinder,LPG), flour(atta,maida), paav(bread), packaging, labour, misc
+Units: kilo/kg→kg, litre→litre, dozen→dozen, piece→unit, cylinder→cylinder
+Numbers: एक=1,दोन=2,तीन=3,पाच=5,दहा=10,वीस=20,तीस=30 / ek=1,don=2,teen=3,paach=5,daha=10,vees=20,tees=30
+Item name in English. If total given→total_amount=given,unit_price=total/qty. If per-unit→unit_price=given,total=qty*price.
+Return ONLY JSON: {"category":"<id>","item_name":"<English>","quantity":<n>,"unit":"<unit>","unit_price":<n>,"total_amount":<n>,"notes":""}`;
+  try {
+    const gr = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.GROQ_API_KEY}` },
+      body: JSON.stringify({ model: 'llama-3.1-8b-instant', max_tokens: 300, temperature: 0, messages: [{ role: 'user', content: prompt }] }),
+    });
+    if (!gr.ok) return res.json({ success: false });
+    const raw   = (await gr.json()).choices?.[0]?.message?.content?.trim() || '{}';
+    const clean = raw.replace(/```json|```/g, '').trim();
+    const s = clean.indexOf('{'), e = clean.lastIndexOf('}');
+    const p = JSON.parse(s !== -1 ? clean.slice(s, e+1) : clean);
+    p.quantity = parseFloat(p.quantity)||1; p.unit_price = parseFloat(p.unit_price)||0; p.total_amount = parseFloat(p.total_amount)||0;
+    if (p.total_amount > 0 && p.unit_price === 0) p.unit_price   = parseFloat((p.total_amount/p.quantity).toFixed(2));
+    if (p.unit_price > 0  && p.total_amount === 0) p.total_amount = parseFloat((p.unit_price*p.quantity).toFixed(2));
+    res.json({ success: true, expense: p, transcript });
+  } catch (err) { res.json({ success: false, error: err.message }); }
+});
+
+// ─── PROFIT ──────────────────────────────────────────────────────────────────
+
+app.get('/api/profit', async (req, res) => {
+  try {
+    const { from, to, period } = req.query;
+    const dateFrom   = from || new Date(Date.now() - 30*86400000).toISOString().split('T')[0];
+    const dateTo     = to   || new Date().toISOString().split('T')[0];
+    const groupExpr  = period === 'month' ? "TO_CHAR(di.date::date,'YYYY-MM')" : 'di.date';
+    const [rows, categoryBreakdown] = await Promise.all([
+      query(`SELECT ${groupExpr} as period, SUM(di.total_income) as total_income,
+               COALESCE(SUM(e.total_amount),0) as total_expense,
+               SUM(di.total_income)-COALESCE(SUM(e.total_amount),0) as profit,
+               COUNT(DISTINCT di.date) as days
+             FROM daily_income di LEFT JOIN expenditure e ON di.date=e.date
+             WHERE di.date BETWEEN $1 AND $2 GROUP BY ${groupExpr} ORDER BY ${groupExpr} DESC`,
+        [dateFrom, dateTo]),
+      query('SELECT category, SUM(total_amount) as total FROM expenditure WHERE date BETWEEN $1 AND $2 GROUP BY category ORDER BY total DESC',
+        [dateFrom, dateTo]),
+    ]);
+    res.json({ rows, categoryBreakdown });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── CALENDAR ────────────────────────────────────────────────────────────────
 
 app.get('/api/calendar/events', (req, res) => {
   const { year, month, date } = req.query;
@@ -290,61 +282,37 @@ app.get('/api/calendar/events', (req, res) => {
 });
 
 app.get('/api/calendar/upcoming', (req, res) => {
-  const days = parseInt(req.query.days) || 7;
-  res.json(getUpcomingEvents(days));
+  res.json(getUpcomingEvents(parseInt(req.query.days) || 7));
 });
 
-// ─── AI RECOMMENDATIONS ──────────────────────────────────────────────────────
+// ─── AI ──────────────────────────────────────────────────────────────────────
 
 app.get('/api/ai/recommendation', async (req, res) => {
-  const date = req.query.date || new Date().toISOString().split('T')[0];
-
-  // Check if we already have today's recommendation
-  const existing = db.prepare(
-    'SELECT * FROM ai_recommendations WHERE date = ? ORDER BY created_at DESC LIMIT 1'
-  ).get(date);
-
-  if (existing && !req.query.force) {
-    return res.json({ success: true, data: JSON.parse(existing.recommendation), cached: true });
-  }
-
-  const result = await generateDailyRecommendation(date);
-
-  if (result.success) {
-    db.prepare('INSERT INTO ai_recommendations (date, recommendation, context) VALUES (?, ?, ?)').run(
-      date,
-      JSON.stringify(result.data),
-      result.raw
-    );
-  }
-
-  res.json(result);
+  try {
+    const date     = req.query.date || new Date().toISOString().split('T')[0];
+    const existing = await queryOne('SELECT * FROM ai_recommendations WHERE date=$1 ORDER BY created_at DESC LIMIT 1', [date]);
+    if (existing && !req.query.force) return res.json({ success: true, data: JSON.parse(existing.recommendation), cached: true });
+    const result = await generateDailyRecommendation(date);
+    if (result.success) await query('INSERT INTO ai_recommendations (date,recommendation,context) VALUES ($1,$2,$3)', [date, JSON.stringify(result.data), result.raw]);
+    res.json(result);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.get('/api/ai/insights', async (req, res) => {
-  const result = await getPersonalizedInsights(req.query.period || 'week');
-  res.json(result);
+  try { res.json(await getPersonalizedInsights(req.query.period || 'week')); }
+  catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ─── HEALTH CHECK ───────────────────────────────────────────────────────────
+// ─── HEALTH ──────────────────────────────────────────────────────────────────
 
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString() });
-});
+app.get('/api/health', (req, res) => res.json({ status: 'ok', db: 'postgresql', time: new Date().toISOString() }));
 
-// Daily cron: generate AI recommendation at 6 AM
 cron.schedule('0 6 * * *', async () => {
   const today = new Date().toISOString().split('T')[0];
-  console.log(`🤖 Generating AI recommendation for ${today}...`);
   const result = await generateDailyRecommendation(today);
-  if (result.success) {
-    db.prepare('INSERT INTO ai_recommendations (date, recommendation, context) VALUES (?, ?, ?)').run(
-      today, JSON.stringify(result.data), result.raw
-    );
-    console.log('✅ AI recommendation saved');
-  }
+  if (result.success) await query('INSERT INTO ai_recommendations (date,recommendation,context) VALUES ($1,$2,$3)', [today, JSON.stringify(result.data), result.raw]);
 });
 
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+  console.log(`🚀 Server on port ${PORT} | DB: PostgreSQL | Voice: Groq`);
 });

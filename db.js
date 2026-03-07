@@ -1,50 +1,66 @@
-const Database = require('better-sqlite3');
+// db.js — PostgreSQL version (replaces better-sqlite3)
+// Uses a connection pool via the 'pg' package
+// DATABASE_URL is automatically set by Render when you attach a PostgreSQL database
 
-const db = new Database('/tmp/snack_centre.db');
+const { Pool } = require('pg');
 
-module.exports = db;
-// Enable WAL mode for better performance
-db.pragma('journal_mode = WAL');
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+});
 
-function initDB() {
-  db.exec(`
-    -- Daily income records
+// Helper: run a query with optional params, returns rows array
+async function query(text, params) {
+  const client = await pool.connect();
+  try {
+    const res = await client.query(text, params);
+    return res.rows;
+  } finally {
+    client.release();
+  }
+}
+
+// Helper: get single row (like better-sqlite3's .get())
+async function queryOne(text, params) {
+  const rows = await query(text, params);
+  return rows[0] || null;
+}
+
+async function initDB() {
+  await query(`
     CREATE TABLE IF NOT EXISTS daily_income (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL UNIQUE,  -- YYYY-MM-DD
+      id SERIAL PRIMARY KEY,
+      date TEXT NOT NULL UNIQUE,
       total_income REAL DEFAULT 0,
       notes TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    -- Expenditure/expenses
     CREATE TABLE IF NOT EXISTS expenditure (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL,           -- YYYY-MM-DD
-      category TEXT NOT NULL,       -- 'vegetable', 'plates', 'oil', 'gas', 'misc', etc.
+      id SERIAL PRIMARY KEY,
+      date TEXT NOT NULL,
+      category TEXT NOT NULL,
       item_name TEXT NOT NULL,
       quantity REAL DEFAULT 1,
-      unit TEXT DEFAULT 'unit',     -- kg, litre, dozen, unit
+      unit TEXT DEFAULT 'unit',
       unit_price REAL NOT NULL,
       total_amount REAL NOT NULL,
       notes TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    -- Snack sales count per day
     CREATE TABLE IF NOT EXISTS snack_sales (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL,           -- YYYY-MM-DD
+      id SERIAL PRIMARY KEY,
+      date TEXT NOT NULL,
       snack_name TEXT NOT NULL,
       count INTEGER DEFAULT 0,
       unit_price REAL DEFAULT 0,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       UNIQUE(date, snack_name)
     );
 
-    -- Snack items master list
     CREATE TABLE IF NOT EXISTS snack_items (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       name TEXT NOT NULL UNIQUE,
       display_name TEXT NOT NULL,
       default_price REAL DEFAULT 0,
@@ -52,44 +68,45 @@ function initDB() {
       sort_order INTEGER DEFAULT 0
     );
 
-    -- AI recommendations log
     CREATE TABLE IF NOT EXISTS ai_recommendations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       date TEXT NOT NULL,
       recommendation TEXT NOT NULL,
       context TEXT,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
-    -- Indian calendar events
     CREATE TABLE IF NOT EXISTS indian_calendar_events (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      date TEXT NOT NULL,           -- YYYY-MM-DD
+      id SERIAL PRIMARY KEY,
+      date TEXT NOT NULL,
       event_name TEXT NOT NULL,
-      event_type TEXT NOT NULL,     -- 'upavas', 'festival', 'amavasya', 'chaturthi', 'ekadashi', 'purnima'
+      event_type TEXT NOT NULL,
       is_recurring INTEGER DEFAULT 0,
-      notes TEXT
+      notes TEXT,
+      UNIQUE(date, event_name)
     );
   `);
 
   // Seed snack items if empty
-  const count = db.prepare('SELECT COUNT(*) as c FROM snack_items').get();
-  if (count.c === 0) {
-    const insert = db.prepare(`
-      INSERT INTO snack_items (name, display_name, default_price, sort_order) VALUES (?, ?, ?, ?)
-    `);
+  const count = await queryOne('SELECT COUNT(*) as c FROM snack_items');
+  if (parseInt(count.c) === 0) {
     const items = [
-      ['vadapav', 'Vada Pav', 15, 1],
-      ['misalpav', 'Misal Pav', 60, 2],
-      ['bhaji', 'Bhaji', 20, 3],
+      ['vadapav',      'Vada Pav',      15, 1],
+      ['misalpav',     'Misal Pav',     60, 2],
+      ['bhaji',        'Bhaji',         20, 3],
       ['ulta_vadapav', 'Ulta Vada Pav', 18, 4],
-      ['vadarasa', 'Vada Rasa', 25, 5],
-      ['paav', 'Plain Paav', 5, 6],
+      ['vadarasa',     'Vada Rasa',     25, 5],
+      ['paav',         'Plain Paav',     5, 6],
     ];
-    items.forEach(item => insert.run(...item));
+    for (const [name, display_name, default_price, sort_order] of items) {
+      await query(
+        'INSERT INTO snack_items (name, display_name, default_price, sort_order) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING',
+        [name, display_name, default_price, sort_order]
+      );
+    }
   }
 
-  console.log('✅ Database initialized');
+  console.log('✅ PostgreSQL database initialized');
 }
 
-module.exports = { db, initDB };
+module.exports = { query, queryOne, initDB };
