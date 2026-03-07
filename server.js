@@ -236,6 +236,7 @@ If nothing matches return: {"orders":[]}`;
       if (!item) item = snackItems.find(i => i.display_name.toLowerCase().includes(o.snack_name.toLowerCase()));
       return item ? { snack_name: item.name, display_name: item.display_name, count: Math.round(Number(o.count)), unit_price: item.default_price } : null;
     }).filter(Boolean);
+    console.log('Voice transcript:', transcript, '→ orders:', JSON.stringify(validOrders));
     res.json({ success: true, orders: validOrders, transcript });
   } catch (err) { res.json({ success: false, error: err.message, orders: [] }); }
 });
