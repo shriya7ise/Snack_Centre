@@ -7,7 +7,7 @@ const { getEventsForDate, getEventsForMonth, getUpcomingEvents, ALL_EVENTS } = r
 const { generateDailyRecommendation, getPersonalizedInsights }               = require('./aiAgent');
 
 const app  = express();
-const PORT = process.env.PORT || 3001;
+const PORT = process.env.PORT || 10000;
 
 app.use(cors());
 app.use(express.json());
