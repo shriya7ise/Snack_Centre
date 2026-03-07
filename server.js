@@ -197,25 +197,44 @@ app.post('/api/voice/parse', async (req, res) => {
   if (!transcript) return res.status(400).json({ success: false, orders: [] });
   try {
     const snackItems = await query('SELECT name, display_name, default_price FROM snack_items WHERE is_active=1 ORDER BY sort_order');
-    const snackList  = snackItems.map(s => `  - "${s.name}" (${s.display_name}, ₹${s.default_price})`).join('\n');
-    const prompt = `Voice order parser for Maharashtra snack stall. Customer said: "${transcript}"
-Menu:\n${snackList}
-Marathi numbers: एक=1,दोन=2,तीन=3,चार=4,पाच=5 / ek=1,don=2,teen=3,char=4,paach=5
-Return ONLY JSON: {"orders":[{"snack_name":"<name>","display_name":"<display>","count":<int>,"unit_price":<price>}]}
-No match: {"orders":[]}`;
+    const snackList  = snackItems.map(s => `  - snack_name="${s.name}" | display="${s.display_name}" | price=Rs.${s.default_price}`).join('\n');
+    const prompt = `You are a voice order parser for a snack stall in Maharashtra, India.
+Customer said: "${transcript}"
+
+Available snacks (use EXACT snack_name from this list):
+${snackList}
+
+Marathi/Roman word mappings:
+- vadapav/vada pav/vada/vadapav = vadapav
+- misal/misalpav/misal pav = misalpav
+- bhaji = bhaji
+- ulta vada/ulta vadapav/ulta_vadapav = ulta_vadapav
+- vada rasa/vadarasa = vadarasa
+- paav/pav = paav
+
+Numbers: ek=1, don=2, teen=3, char=4, paach=5, saha=6, saat=7, aath=8, nau=9, daha=10, pandhra=15, vees=20
+Marathi: एक=1, दोन=2, तीन=3, चार=4, पाच=5, सहा=6, सात=7, आठ=8, नऊ=9, दहा=10
+If no number mentioned assume count=1.
+
+Return ONLY raw JSON no explanation:
+{"orders":[{"snack_name":"<exact name from menu above>","display_name":"<display>","count":<integer>,"unit_price":<price>}]}
+If nothing matches return: {"orders":[]}`;
 
     const gr = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.GROQ_API_KEY}` },
-      body: JSON.stringify({ model: 'llama-3.1-8b-instant', max_tokens: 250, temperature: 0, messages: [{ role: 'user', content: prompt }] }),
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.GROQ_API_KEY}` },
+      body: JSON.stringify({ model: 'llama-3.1-8b-instant', max_tokens: 300, temperature: 0, messages: [{ role: 'user', content: prompt }] }),
     });
     if (!gr.ok) return res.json({ success: false, orders: [] });
     const raw   = (await gr.json()).choices?.[0]?.message?.content?.trim() || '{}';
-    const clean = raw.replace(/```json|```/g, '').trim();
-    const s = clean.indexOf('{'), e = clean.lastIndexOf('}');
-    const parsed = JSON.parse(s !== -1 ? clean.slice(s, e+1) : clean);
+    const clean = raw.replace(/\`\`\`json|\`\`\`/g, '').trim();
+    const si = clean.indexOf('{'), ei = clean.lastIndexOf('}');
+    const parsed = JSON.parse(si !== -1 ? clean.slice(si, ei+1) : clean);
     const validOrders = (parsed.orders || []).filter(o => o.snack_name && o.count > 0).map(o => {
-      const item = snackItems.find(i => i.name === o.snack_name);
-      return item ? { snack_name: item.name, display_name: item.display_name, count: Math.round(o.count), unit_price: item.default_price } : null;
+      let item = snackItems.find(i => i.name === o.snack_name);
+      if (!item) item = snackItems.find(i => i.name.includes(o.snack_name) || o.snack_name.includes(i.name));
+      if (!item) item = snackItems.find(i => i.display_name.toLowerCase().includes(o.snack_name.toLowerCase()));
+      return item ? { snack_name: item.name, display_name: item.display_name, count: Math.round(Number(o.count)), unit_price: item.default_price } : null;
     }).filter(Boolean);
     res.json({ success: true, orders: validOrders, transcript });
   } catch (err) { res.json({ success: false, error: err.message, orders: [] }); }
@@ -307,11 +326,26 @@ app.get('/api/ai/insights', async (req, res) => {
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', db: 'postgresql', time: new Date().toISOString() }));
 
+// Daily AI recommendation at 6 AM
 cron.schedule('0 6 * * *', async () => {
   const today = new Date().toISOString().split('T')[0];
   const result = await generateDailyRecommendation(today);
   if (result.success) await query('INSERT INTO ai_recommendations (date,recommendation,context) VALUES ($1,$2,$3)', [today, JSON.stringify(result.data), result.raw]);
 });
+
+// ─── KEEP ALIVE (every 14 min so Render free tier never sleeps) ──────────────
+const SELF_URL = process.env.RENDER_EXTERNAL_URL || null;
+if (SELF_URL) {
+  cron.schedule('*/14 * * * *', async () => {
+    try {
+      await fetch(`${SELF_URL}/api/health`);
+      console.log('💓 Keep-alive ping sent');
+    } catch (e) {
+      console.log('Keep-alive ping failed:', e.message);
+    }
+  });
+  console.log(`💓 Keep-alive enabled → ${SELF_URL}/api/health`);
+}
 
 app.listen(PORT, () => {
   console.log(`🚀 Server on port ${PORT} | DB: PostgreSQL | Voice: Groq`);
