@@ -3,10 +3,11 @@
 // DATABASE_URL is automatically set by Render when you attach a PostgreSQL database
 
 const { Pool } = require('pg');
-
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : false,
+  ssl: {
+    rejectUnauthorized: false  // Bypass self-signed cert validation (Render uses self-signed certs)
+  },
 });
 
 // Helper: run a query with optional params, returns rows array
@@ -91,11 +92,11 @@ async function initDB() {
   const count = await queryOne('SELECT COUNT(*) as c FROM snack_items');
   if (parseInt(count.c) === 0) {
     const items = [
-      ['vadapav',      'Vada Pav',      15, 1],
-      ['misalpav',     'Misal Pav',     60, 2],
-      ['bhaji',        'Bhaji',         20, 3],
-      ['ulta_vadapav', 'Ulta Vada Pav', 18, 4],
-      ['vadarasa',     'Vada Rasa',     25, 5],
+      ['vadapav',      'Vada Pav',      20, 1],
+      ['misalpav',     'Misal Pav',     50, 2],
+      ['bhaji',        'Bhaji',         7, 3],
+      ['ulta_vadapav', 'Pav Vada', 25, 4],
+      ['vadarasa',     'Vada Rasa',     50, 5],
       ['paav',         'Plain Paav',     5, 6],
     ];
     for (const [name, display_name, default_price, sort_order] of items) {

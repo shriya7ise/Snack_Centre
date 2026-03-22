@@ -292,6 +292,18 @@ app.get('/api/profit', async (req, res) => {
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
+app.get('/api/fix-prices', async (req, res) => {
+  try {
+    await query("UPDATE snack_items SET default_price=20 WHERE name='vadapav'");
+    await query("UPDATE snack_items SET default_price=50 WHERE name='misalpav'");
+    await query("UPDATE snack_items SET default_price=7  WHERE name='bhaji'");
+    await query("UPDATE snack_items SET default_price=25 WHERE name='ulta_vadapav'");
+    await query("UPDATE snack_items SET default_price=50 WHERE name='vadarasa'");
+    await query("UPDATE snack_items SET default_price=5  WHERE name='paav'");
+    res.json({ success: true, message: 'Prices updated!' });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 // ─── CALENDAR ────────────────────────────────────────────────────────────────
 
 app.get('/api/calendar/events', (req, res) => {
